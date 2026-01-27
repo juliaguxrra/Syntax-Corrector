@@ -1,116 +1,125 @@
-class SparkBug {
-  constructor() {}
-  checkSyntax(code) {
-    try {
-      new Function(code);
-      return { isValid: true, error: null };
-    } 
-    catch (err) {
-      return { isValid: false, error: err.message };
+const acorn = require("acorn");
+const ts = require("typescript");
+
+class SparkBug{
+  constructor(){}
+  detectLanguage(code){
+    if (
+      /\b(interface|type|enum|implements|readonly|as\s+\w+|:\s*\w+)/.test(code)
+    ) {
+      return "ts";
     }
+    return "js";
+  }
+  parseJS(code){
+    try {
+      acorn.parse(code,{
+        ecmaVersion: "latest",
+        sourceType: "module",
+        locations: true
+      });
+      return [];
+    } catch (err){
+      return [
+        {
+          message: err.message,
+          line: err.loc?.line ?? null,
+          column: err.loc?.column ?? null
+        }
+      ];
+    }
+  }
+  parseTS(code){
+    const sourceFile = ts.createSourceFile(
+      "file.ts",
+      code,
+      ts.ScriptTarget.Latest,
+      true
+    );
+    return sourceFile.parseDiagnostics.map(d => {
+      const pos = sourceFile.getLineAndCharacterOfPosition(d.start);
+      return {
+        message: ts.flattenDiagnosticMessageText(d.messageText, "\n"),
+        line: pos.line + 1,
+        column: pos.character + 1
+      };
+    });
+  }
+  autoFixSemicolons(code){
+    return code
+      .split("\n")
+      .map(line => {
+        const t = line.trim();
+        if (
+          t &&
+          !t.endsWith(";") &&
+          !t.endsWith("{") &&
+          !t.endsWith("}") &&
+          !t.endsWith(",") &&
+          !/^(if|for|while|switch|function|class|interface|type|enum)\b/.test(t)
+        ) {
+          return line + ";";
+        }
+        return line;
+      })
+      .join("\n");
+  }
+
+  autoFixTrailingCommas(code){
+    return code.replace(/,\s*([\]}])/g, "$1");
   }
 
   autoCorrect(code) {
     let corrected = code;
-    corrected = corrected.replace(/function\s+(\w+)\s*([^({;]*)/g, (match, name, params) => {
-      if (!params.includes('(')) return `function ${name}()`;
-      return match;
-    });
-    corrected = corrected.replace(/\b(\w+)\s*=>/g, '($1) =>');
-    const pairs = [
-      { open: '{', close: '}' },
-      { open: '(', close: ')' },
-      { open: '[', close: ']' },
-    ];
-    corrected = corrected
-      .split('\n')
-      .map((line) => {
-        let newLine = line;
-        pairs.forEach(({ open, close }) => {
-          const openCount = (newLine.match(new RegExp(`\\${open}`, 'g')) || []).length;
-          const closeCount = (newLine.match(new RegExp(`\\${close}`, 'g')) || []).length;
-          if (openCount > closeCount) {
-            const missingCount = openCount - closeCount;
-            newLine += close.repeat(missingCount);
-          }
-        });
-        return newLine;
-      })
-      .join('\n');
-    corrected = corrected
-      .split('\n')
-      .map((line) => {
-        const trimmed = line.trim();
-        if (
-          trimmed.length > 0 &&
-          !/[;{}]$/.test(trimmed) &&
-          !/^(function|if|else|for|while|return|class|switch|try|catch|finally)\b/.test(trimmed)
-        ) {
-          return line + ';';
-        }
-        return line;
-      })
-      .join('\n');
-    corrected = corrected
-      .split('\n')
-      .map((line) => {
-        const trimmed = line.trim();
-        if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(trimmed)) {
-          return line.replace(trimmed, `${trimmed}()`);
-        }
-        return line;
-      })
-      .join('\n');
+    corrected = this.autoFixSemicolons(corrected);
+    corrected = this.autoFixTrailingCommas(corrected);
     return corrected;
   }
   highlightFixes(original, corrected) {
-    const origLines = original.split('\n');
-    const corrLines = corrected.split('\n');
+    const origLines = original.split("\n");
+    const corrLines = corrected.split("\n");
     const fixes = [];
-    corrLines.forEach((line, idx) => {
-      if (line !== origLines[idx]) {
+    corrLines.forEach((line, i) => {
+      if (line !== origLines[i]) {
         fixes.push({
-          line: idx + 1,
-          original: origLines[idx] ?? '',
-          fixed: line,
+          line: i + 1,
+          original: origLines[i] ?? "",
+          fixed: line
         });
       }
     });
+
     return fixes;
   }
-
   analyzeCode(code) {
-    let currentCode = code;
-    const syntaxErrors = [];
-    const allFixes = [];
-    let attempts = 0;
-    const maxAttempts = 10;
-    while (attempts < maxAttempts) {
-      attempts++;
-      const { isValid, error } = this.checkSyntax(currentCode);
-      if (isValid) break;
-      syntaxErrors.push(error);
-      const correctedCode = this.autoCorrect(currentCode);
-      if (correctedCode === currentCode || correctedCode.trim().length === 0) {
-        break;
-      }
-      const fixes = this.highlightFixes(currentCode, correctedCode);
-      allFixes.push(...fixes);
-      currentCode = correctedCode;
+    const language = this.detectLanguage(code);
+    let errors =
+      language === "ts"
+        ? this.parseTS(code)
+        : this.parseJS(code);
+
+    let correctedCode = code;
+    let fixes = [];
+
+    if (errors.length > 0) {
+      const fixed = this.autoCorrect(code);
+      fixes = this.highlightFixes(code, fixed);
+      correctedCode = fixed;
+      errors =
+        language === "ts"
+          ? this.parseTS(correctedCode)
+          : this.parseJS(correctedCode);
     }
-    if (attempts >= maxAttempts) {
-      syntaxErrors.push('Maximum correction attempts reached. Possible infinite loop.');
-    }
-    return {
-      syntaxErrors,
-      correctedCode: currentCode,
-      fixes: allFixes,
+    return{
+      language,
+      errorCount: errors.length,
+      errors,
+      fixes,
+      correctedCode,
       message:
-        syntaxErrors.length === 0
-          ? 'No syntax errors found.'
-          : allFixes.length === 0
-          ? `${syntaxErrors.length} syntax errors found but could not be auto-corrected.`
-          : `${syntaxErrors.length} syntax errors found and auto-corrected; some may remain.`,
+        errors.length === 0
+          ? "No syntax errors found."
+          : "Syntax errors detected! Fixes have been applied."
     };
   }
 }
